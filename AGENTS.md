@@ -7,6 +7,8 @@ Outline is a collaborative knowledge base. React + TypeScript frontend, Koa RPC 
 
 See docs/ARCHITECTURE.md for details.
 
+This repository is a fork of outline/outline with changes for self-hosted use. Procedures that only apply to this fork, such as migration steps for existing instances, fork-specific environment variables, and notes for merging upstream, are documented in /docs/FORK.md. Add any new fork-specific procedure to that file instead of creating a new document.
+
 ## General
 
 - Do not create new markdown (.md) files.
