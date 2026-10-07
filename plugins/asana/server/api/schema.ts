@@ -2,6 +2,7 @@ import { isEmpty } from "es-toolkit/compat";
 import { z } from "zod";
 import { BaseSchema } from "@server/routes/api/schema";
 
+/** The query of the OAuth callback, Asana sends either a code or an error. */
 export const AsanaCallbackSchema = BaseSchema.extend({
   query: z
     .object({

@@ -2,6 +2,5 @@
   "id": "asana",
   "name": "Asana",
   "priority": 16,
-  "description": "Adds an Asana integration for link unfurling and converting links to mentions.",
-  "after": "linear"
+  "description": "Adds an Asana integration for previewing task and project links with each user's own access."
 }

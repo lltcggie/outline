@@ -1,46 +1,171 @@
-import queryString from "query-string";
 import env from "@shared/env";
-import { MentionType, UnfurlResourceType } from "@shared/types";
+import { MentionType } from "@shared/types";
 import { integrationSettingsPath } from "@shared/utils/routeHelpers";
 
 export const AsanaOAuthNonceCookie = "asanaOAuthNonce";
 
-export type OAuthState = {
+/** The state carried through the OAuth flow, see authUrl and parseState. */
+export interface OAuthState {
+  /** The team the user linking the account belongs to, for routing. */
   teamId: string;
+  /** The nonce that ties the callback to the session that started it. */
   nonce: string;
-};
-
-export interface AsanaResource {
-  /** The type of resource the URL points to. */
-  type: UnfurlResourceType.Issue | UnfurlResourceType.Project;
-  /** The Asana gid of the resource. */
-  id: string;
-  /** The Asana gid of the workspace, not present in the older URL format. */
-  workspaceId?: string;
 }
 
+/** A task or project an Asana URL points at. */
+export type AsanaResource =
+  | {
+      type: "task";
+      /** The task gid. */
+      gid: string;
+      /** The project the URL opened the task in, if any. */
+      projectGid?: string;
+    }
+  | {
+      type: "project";
+      /** The project gid. */
+      gid: string;
+    };
+
+/**
+ * Helpers shared by the client and the server of the Asana plugin: the URLs
+ * of Asana, the OAuth URLs and state, and the recognition of the task or
+ * project an app.asana.com link points at.
+ */
 export class AsanaUtils {
-  public static oauthScopes = [
-    "custom_fields:read",
-    "projects:read",
-    "tags:read",
-    "tasks:read",
-    "users:read",
-    "workspaces:read",
-  ];
+  /** The host of the Asana web application. */
+  public static hostname = "app.asana.com";
 
   public static apiUrl = "https://app.asana.com/api/1.0";
+  public static authorizeUrl = "https://app.asana.com/-/oauth_authorize";
   public static tokenUrl = "https://app.asana.com/-/oauth_token";
-  public static revokeUrl = "https://app.asana.com/-/oauth_revoke";
-  private static authBaseUrl = "https://app.asana.com/-/oauth_authorize";
 
-  private static settingsUrl = integrationSettingsPath("asana");
+  /** The color of completed tasks and active projects. */
+  public static completedColor = "#58a182";
+
+  /** The color of incomplete tasks and archived projects. */
+  public static incompleteColor = "#6d6e6f";
+
+  /** The color of projects without a color of their own. */
+  public static defaultProjectColor = "#8da3a6";
+
+  private static gidPattern = /^\d+$/;
+
+  /** The colors a project can be given in Asana. */
+  private static projectColors: Record<string, string> = {
+    "dark-pink": "#e362e3",
+    "dark-green": "#62d26f",
+    "dark-blue": "#4186e0",
+    "dark-red": "#e8384f",
+    "dark-teal": "#20aaea",
+    "dark-brown": "#eec300",
+    "dark-orange": "#fd612c",
+    "dark-purple": "#7a6ff0",
+    "dark-warm-gray": "#8da3a6",
+    "light-pink": "#fc91ad",
+    "light-green": "#a4cf30",
+    "light-blue": "#4573d2",
+    "light-red": "#fb5779",
+    "light-teal": "#37c5ab",
+    "light-brown": "#f8df72",
+    "light-orange": "#fd9a00",
+    "light-purple": "#aa62e3",
+    "light-warm-gray": "#a6a6a6",
+  };
 
   /**
-   * Parses the state parameter of the OAuth flow.
+   * Returns the color a project is shown with.
    *
-   * @param state the serialized state.
-   * @returns the parsed state, or undefined if it is invalid.
+   * @param color the color name of the project in Asana, if any.
+   * @returns a hex color string.
+   */
+  public static getColorForProject(color?: string | null): string {
+    return (color && this.projectColors[color]) || this.defaultProjectColor;
+  }
+
+  /**
+   * Determines the type of mention an Asana URL represents.
+   *
+   * @param url the URL to evaluate.
+   * @returns the mention type, or undefined if this is not an Asana URL for a
+   * task or project.
+   */
+  public static mentionType(url: URL): MentionType | undefined {
+    const resource = this.parseUrl(url);
+
+    switch (resource?.type) {
+      case "task":
+        return MentionType.Issue;
+      case "project":
+        return MentionType.Project;
+      default:
+        return undefined;
+    }
+  }
+
+  /** The path of the Asana settings page, where OAuth redirects back to. */
+  public static get url() {
+    return integrationSettingsPath("asana");
+  }
+
+  /**
+   * Generates the settings URL to redirect to after an authorization error.
+   *
+   * @param error the error to include in the URL.
+   * @returns the URL to redirect to.
+   */
+  public static errorUrl(error: string): string {
+    return `${this.url}?error=${encodeURIComponent(error)}`;
+  }
+
+  /**
+   * Generates the callback URL for Asana OAuth.
+   *
+   * @param baseUrl the base URL of the application.
+   * @param params optional query parameters to include in the callback URL.
+   * @returns the full callback URL.
+   */
+  public static callbackUrl(
+    { baseUrl, params }: { baseUrl: string; params?: string } = {
+      baseUrl: env.URL,
+      params: undefined,
+    }
+  ): string {
+    const callbackPath = "/api/asana.callback";
+    return params
+      ? `${baseUrl}${callbackPath}?${params}`
+      : `${baseUrl}${callbackPath}`;
+  }
+
+  /**
+   * Generates the authorization URL for Asana OAuth.
+   *
+   * @param state the OAuth state with teamId for routing and nonce for CSRF.
+   * @param clientId the client id of the OAuth application.
+   * @param scopes the scopes to request, space separated.
+   * @returns the URL to redirect the user to Asana's authorization page.
+   */
+  public static authUrl(
+    state: OAuthState,
+    clientId: string,
+    scopes: string
+  ): string {
+    const params = new URLSearchParams({
+      client_id: clientId,
+      redirect_uri: this.callbackUrl(),
+      response_type: "code",
+      state: JSON.stringify(state),
+      scope: scopes,
+    });
+
+    return `${this.authorizeUrl}?${params.toString()}`;
+  }
+
+  /**
+   * Parses an OAuth state string from an Asana callback.
+   *
+   * @param state the state string carried in the callback query.
+   * @returns the parsed OAuth state, or undefined if it cannot be parsed.
    */
   public static parseState(state: string): OAuthState | undefined {
     try {
@@ -51,174 +176,108 @@ export class AsanaUtils {
   }
 
   /**
-   * Parses an Asana task or project URL, in either of these formats:
+   * Whether a URL is on the Asana web application. The scheme is not checked,
+   * Asana redirects http to https so an http link points at the same resource
+   * and must not be passed on to other unfurl providers either.
    *
-   * - /1/:workspace/project/:project/task/:task
-   * - /0/:project/:task
-   *
-   * @param url the URL to parse.
-   * @returns the resource, or undefined if the URL is not a task or project.
+   * @param input the URL to check.
+   * @returns true if the URL is hosted on app.asana.com.
    */
-  public static parseUrl(url: URL): AsanaResource | undefined {
-    if (url.hostname !== "app.asana.com") {
+  public static isAsanaUrl(input: string | URL): boolean {
+    const url = this.toUrl(input);
+    return !!url && url.hostname === this.hostname;
+  }
+
+  /**
+   * Recognizes the Asana task or project an app.asana.com URL points at.
+   *
+   * Supported forms:
+   *   https://app.asana.com/1/{workspace}/project/{project}/task/{task}
+   *   https://app.asana.com/1/{workspace}/task/{task}
+   *   https://app.asana.com/1/{workspace}/project/{project}/list/{view}  (and board, overview, …)
+   *   https://app.asana.com/0/{project}/{task}[/f]
+   *   https://app.asana.com/0/0/{task}
+   *   https://app.asana.com/0/{project}[/list|/board|…]
+   *
+   * @param input the URL to parse.
+   * @returns the resource, or undefined for any other URL (inbox, search, home, …).
+   */
+  public static parseUrl(input: string | URL): AsanaResource | undefined {
+    const url = this.toUrl(input);
+    if (!url || !this.isAsanaUrl(url)) {
       return undefined;
     }
 
-    const { pathname } = url;
-    const task =
-      /^\/1\/(?<workspaceId>\d+)\/(?:.+\/)?task\/(?<id>\d+)(?:\/|$)/.exec(
-        pathname
-      ) ?? /^\/0\/(?<projectId>\d+)\/(?<id>\d+)(?:\/|$)/.exec(pathname);
+    const parts = url.pathname.split("/").filter(Boolean);
 
-    // Older links to a project repeat its gid in place of the task.
-    if (task?.groups && task.groups.id !== task.groups.projectId) {
-      return {
-        type: UnfurlResourceType.Issue,
-        id: task.groups.id,
-        workspaceId: task.groups.workspaceId,
-      };
+    // Current URL format: /1/{workspace}/...
+    if (parts[0] === "1") {
+      const rest = parts.slice(2);
+
+      const projectIndex = rest.indexOf("project");
+      const projectGid =
+        projectIndex !== -1 && this.isGid(rest[projectIndex + 1])
+          ? rest[projectIndex + 1]
+          : undefined;
+
+      const taskIndex = rest.lastIndexOf("task");
+      if (taskIndex !== -1 && this.isGid(rest[taskIndex + 1])) {
+        return { type: "task", gid: rest[taskIndex + 1], projectGid };
+      }
+
+      return projectGid ? { type: "project", gid: projectGid } : undefined;
     }
 
-    const project =
-      /^\/1\/(?<workspaceId>\d+)\/project\/(?<id>\d+)(?:\/|$)/.exec(pathname) ??
-      /^\/0\/(?<id>[1-9]\d*)(?:\/|$)/.exec(pathname);
+    // Legacy URL format: /0/{project or 0}/{task}
+    if (parts[0] === "0") {
+      const [, container, item] = parts;
 
-    if (project?.groups) {
-      return {
-        type: UnfurlResourceType.Project,
-        id: project.groups.id,
-        workspaceId: project.groups.workspaceId,
-      };
+      if (!container || !this.gidPattern.test(container)) {
+        return undefined; // /0/search, /0/inbox, /0/home, …
+      }
+
+      if (this.isGid(item)) {
+        return {
+          type: "task",
+          gid: item,
+          projectGid: this.isGid(container) ? container : undefined,
+        };
+      }
+
+      return this.isGid(container)
+        ? { type: "project", gid: container }
+        : undefined;
     }
 
     return undefined;
   }
 
   /**
-   * Determines the type of mention an Asana URL represents.
+   * Whether a path segment is a gid. Asana uses "0" for "no project" in
+   * legacy URLs, which is not a gid of its own.
    *
-   * @param url the URL to evaluate.
-   * @returns the mention type, or undefined if this is not an Asana URL for a
-   * resource that can be mentioned.
+   * @param value the path segment.
+   * @returns true if the segment is a gid.
    */
-  public static mentionType(url: URL): MentionType | undefined {
-    switch (AsanaUtils.parseUrl(url)?.type) {
-      case UnfurlResourceType.Issue:
-        return MentionType.Issue;
-      case UnfurlResourceType.Project:
-        return MentionType.Project;
-      default:
-        return undefined;
-    }
+  private static isGid(value: string | undefined): value is string {
+    return !!value && this.gidPattern.test(value) && value !== "0";
   }
 
   /**
-   * Returns the hex value that Asana displays for a color name in its API.
+   * Parses a URL unless it is already parsed.
    *
-   * @param name the color name, such as "dark-pink".
-   * @returns the hex color, gray when there is no color.
+   * @param input the URL string or object.
+   * @returns the parsed URL, or undefined if the string is not a valid URL.
    */
-  public static getColor(name: string | null | undefined): string {
-    switch (name) {
-      case "dark-red":
-        return "#fd767b";
-      case "dark-orange":
-        return "#f88f4f";
-      case "light-orange":
-        return "#ecac22";
-      case "dark-brown":
-      case "light-brown":
-      case "light-yellow":
-        return "#e7c42b";
-      case "light-green":
-        return "#aed268";
-      case "dark-green":
-        return "#85d7a2";
-      case "light-teal":
-        return "#5ec5dc";
-      case "dark-teal":
-        return "#74d7ca";
-      case "dark-blue":
-      case "light-blue":
-        return "#6b9ff6";
-      case "dark-purple":
-        return "#ad9eff";
-      case "light-purple":
-        return "#d98eea";
-      case "light-pink":
-        return "#f597e1";
-      case "dark-pink":
-        return "#fb83bf";
-      case "light-red":
-        return "#ff99b1";
-      default:
-        return "#a0a0a0";
+  private static toUrl(input: string | URL): URL | undefined {
+    if (input instanceof URL) {
+      return input;
     }
-  }
 
-  /**
-   * Returns the color that Asana displays for the status of a task or project.
-   *
-   * @param status the state of the task or project.
-   * @returns the hex color, gray when there is no status.
-   */
-  public static getStatusColor(status: string | undefined): string {
-    switch (status) {
-      case "completed":
-      case "approved":
-      case "complete":
-        return "#5da283";
-      case "changes_requested":
-        return "#f1bd6c";
-      case "rejected":
-        return "#f06a6a";
-      default:
-        return "#a0a0a0";
+    try {
+      return new URL(input);
+    } catch {
+      return undefined;
     }
-  }
-
-  /**
-   * @returns the path to redirect to once connected.
-   */
-  public static successUrl() {
-    return this.settingsUrl;
-  }
-
-  /**
-   * @param error the error code to display.
-   * @returns the path to redirect to when connecting failed.
-   */
-  public static errorUrl(error: string) {
-    return `${this.settingsUrl}?error=${encodeURIComponent(error)}`;
-  }
-
-  /**
-   * @param options the base URL and query string of the callback.
-   * @returns the OAuth callback URL.
-   */
-  public static callbackUrl(
-    { baseUrl, params }: { baseUrl: string; params?: string } = {
-      baseUrl: env.URL,
-      params: undefined,
-    }
-  ) {
-    return params
-      ? `${baseUrl}/api/asana.callback?${params}`
-      : `${baseUrl}/api/asana.callback`;
-  }
-
-  /**
-   * @param options the state to send through the OAuth flow.
-   * @returns the URL where the user authorizes the connection.
-   */
-  public static authUrl({ state }: { state: OAuthState }) {
-    const params = {
-      client_id: env.ASANA_CLIENT_ID,
-      redirect_uri: this.callbackUrl(),
-      state: JSON.stringify(state),
-      scope: this.oauthScopes.join(" "),
-      response_type: "code",
-    };
-    return `${this.authBaseUrl}?${queryString.stringify(params)}`;
   }
 }

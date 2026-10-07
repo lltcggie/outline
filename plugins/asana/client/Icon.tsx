@@ -7,19 +7,30 @@ type Props = {
   monochrome?: boolean;
 };
 
-export default function Icon({
+/**
+ * The Asana logo, three dots in a triangle.
+ *
+ * @param props the size and color of the icon.
+ * @returns the icon as an SVG element.
+ */
+export function AsanaIcon({
   size = 24,
   fill = "currentColor",
   monochrome = true,
 }: Props) {
+  const color = monochrome ? fill : "#F06A6A";
+
   return (
     <svg
-      fill={monochrome ? fill : "#F06A6A"}
+      fill={color}
       width={size}
       height={size}
-      viewBox="-6 -6 36 36"
+      viewBox="0 0 24 24"
+      xmlns="http://www.w3.org/2000/svg"
     >
-      <path d="M18.78 12.653c-2.882 0-5.22 2.336-5.22 5.22s2.338 5.22 5.22 5.22 5.22-2.34 5.22-5.22-2.336-5.22-5.22-5.22zm-13.56 0c-2.88 0-5.22 2.337-5.22 5.22s2.338 5.22 5.22 5.22 5.22-2.338 5.22-5.22-2.336-5.22-5.22-5.22zm12-6.525c0 2.883-2.337 5.22-5.22 5.22-2.882 0-5.22-2.337-5.22-5.22 0-2.88 2.338-5.22 5.22-5.22 2.883 0 5.22 2.34 5.22 5.22z" />
+      <circle cx="12" cy="7.25" r="4.25" />
+      <circle cx="6.5" cy="16.75" r="4.25" />
+      <circle cx="17.5" cy="16.75" r="4.25" />
     </svg>
   );
 }

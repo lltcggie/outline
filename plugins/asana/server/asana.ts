@@ -1,12 +1,20 @@
+import { addSeconds } from "date-fns";
+import { truncate } from "es-toolkit/compat";
 import { t } from "i18next";
+import type { Transaction } from "sequelize";
+import { Op } from "sequelize";
 import { z } from "zod";
-import type { IntegrationType } from "@shared/types";
-import { IntegrationService, UnfurlResourceType } from "@shared/types";
-import { toError } from "@shared/utils/error";
-import { Second } from "@shared/utils/time";
+import {
+  IntegrationService,
+  IntegrationType,
+  UnfurlResourceType,
+} from "@shared/types";
+import { dateToReadable } from "@shared/utils/date";
+import { errToString, toError } from "@shared/utils/error";
+import { createContext } from "@server/context";
 import Logger from "@server/logging/Logger";
-import { Integration } from "@server/models";
-import type User from "@server/models/User";
+import type { User } from "@server/models";
+import { Integration, IntegrationAuthentication } from "@server/models";
 import type {
   UnfurlIssueOrPR,
   UnfurlProject,
@@ -14,58 +22,85 @@ import type {
 } from "@server/types";
 import fetch from "@server/utils/fetch";
 import { opts } from "@server/utils/i18n";
+import type { AsanaResource } from "../shared/AsanaUtils";
 import { AsanaUtils } from "../shared/AsanaUtils";
 import env from "./env";
 
+const requestTimeout = 10_000;
+const maxDescriptionLength = 300;
+
+// Punctuation that Markdown, or an extension of the editor such as highlights
+// and emoji, gives a meaning anywhere in a line.
+const markdownPunctuation = /[\\`*_~[\]<>|&=$:#]/g;
+
+// Markers that only start a list at the beginning of a line, the rest of the
+// block syntax starts with punctuation escaped above. A number is kept and
+// the punctuation after it is escaped.
+const markdownListMarker = /^(\d*)([+-]|[.)])/;
+
+type AsanaTask = Extract<AsanaResource, { type: "task" }>;
+type AsanaProject = Extract<AsanaResource, { type: "project" }>;
+
+const AccessTokenResponseSchema = z.object({
+  access_token: z.string(),
+  expires_in: z.number(),
+  refresh_token: z.string(),
+});
+
 const RefreshTokenResponseSchema = z.object({
   access_token: z.string(),
-  refresh_token: z.string().optional(),
   expires_in: z.number(),
+  // A new refresh token is not issued when refreshing.
+  refresh_token: z.string().optional(),
 });
 
-const AccessTokenResponseSchema = RefreshTokenResponseSchema.extend({
-  refresh_token: z.string(),
-  data: z.object({ gid: z.string(), name: z.string() }),
+const CurrentUserSchema = z.object({
+  gid: z.string(),
+  name: z.string(),
+  email: z.string().nullish(),
+  photo: z
+    .object({ image_128x128: z.string().optional() })
+    .nullable()
+    .optional(),
 });
 
-const WorkspaceSchema = z.object({ gid: z.string(), name: z.string() });
-
-const UserSchema = z.object({
-  name: z.string().optional(),
-  photo: z.object({ image_60x60: z.string().nullish() }).nullish(),
+const MembershipSchema = z.object({
+  project: z
+    .object({
+      gid: z.string(),
+      name: z.string(),
+      color: z.string().nullish(),
+    })
+    .nullish(),
+  section: z.object({ name: z.string() }).nullish(),
 });
 
 const TaskSchema = z.object({
   name: z.string(),
   notes: z.string().nullish(),
-  permalink_url: z.string(),
   completed: z.boolean(),
-  resource_subtype: z.string(),
-  approval_status: z.string().nullish(),
+  due_on: z.string().nullable(),
   created_at: z.string(),
-  created_by: UserSchema.nullish(),
-  custom_fields: z
-    .array(
-      z.object({
-        representation_type: z.string().nullish(),
-        display_value: z.string().nullish(),
-      })
-    )
-    .nullish(),
-  tags: z.array(z.object({ name: z.string(), color: z.string().nullish() })),
+  assignee: z.object({ name: z.string() }).nullable(),
+  // The name of the creator is only returned for the requesting user.
+  created_by: z.object({ name: z.string().optional() }).nullish(),
+  memberships: z.array(MembershipSchema),
 });
+
+type Membership = z.infer<typeof MembershipSchema>;
+type ProjectMembership = Membership & {
+  project: NonNullable<Membership["project"]>;
+};
 
 const ProjectSchema = z.object({
   gid: z.string(),
   name: z.string(),
-  notes: z.string().nullish(),
-  permalink_url: z.string(),
-  color: z.string().nullish(),
-  completed: z.boolean(),
+  notes: z.string().nullable(),
+  color: z.string().nullable(),
   archived: z.boolean(),
   created_at: z.string(),
-  due_on: z.string().nullish(),
-  owner: UserSchema.nullish(),
+  due_on: z.string().nullable(),
+  owner: z.object({ name: z.string() }).nullable(),
 });
 
 const TaskCountsSchema = z.object({
@@ -73,333 +108,675 @@ const TaskCountsSchema = z.object({
   num_completed_tasks: z.number(),
 });
 
-type Task = z.infer<typeof TaskSchema>;
-type Project = z.infer<typeof ProjectSchema>;
-type TaskCounts = z.infer<typeof TaskCountsSchema>;
+// The body of an error from the OAuth token endpoint, see RFC 6749 §5.2.
+const TokenErrorSchema = z.object({
+  error: z.string(),
+  error_description: z.string().optional(),
+});
 
+// The body of an error from the API, see
+// https://developers.asana.com/docs/errors
+const ApiErrorSchema = z.object({
+  errors: z.array(z.object({ message: z.string() })),
+});
+
+type LinkedAccount = Integration<IntegrationType.LinkedAccount>;
+
+/** An error response from Asana, with the status Asana responded with. */
+export class AsanaApiError extends Error {
+  constructor(
+    public status: number,
+    detail?: string,
+    /**
+     * The OAuth error code of a token endpoint response, such as
+     * "invalid_grant" when the refresh token was revoked.
+     */
+    public code?: string
+  ) {
+    super(
+      `Asana responded with status ${status}${detail ? `: ${detail}` : ""}`
+    );
+  }
+
+  /**
+   * Whether the request was refused because the access token lacks an OAuth
+   * scope the endpoint requires, which is a configuration problem of the
+   * application rather than a resource the user cannot see. Asana reports
+   * this as 403 with a message naming the scopes, there is no error code.
+   *
+   * @returns true if a required scope is missing.
+   */
+  public get isMissingScope(): boolean {
+    return this.status === 403 && /\bscopes?\b/i.test(this.message);
+  }
+}
+
+/**
+ * The Asana API on behalf of the users that linked their accounts: the OAuth
+ * token exchange, the requests for tasks and projects, and the unfurling of
+ * app.asana.com links with the access of the requesting user.
+ */
 export class Asana {
   /**
    * Exchanges an OAuth code for an access token.
    *
-   * @param code the OAuth code.
-   * @returns the tokens, and the Asana user that authorized the connection.
+   * @param code the authorization code from the OAuth callback.
+   * @returns the access token, its lifetime and a refresh token.
    */
-  public static async oauthAccess(code: string) {
-    const res = await Asana.postOAuth(AsanaUtils.tokenUrl, {
-      grant_type: "authorization_code",
-      redirect_uri: AsanaUtils.callbackUrl(),
-      code,
-    });
-    return AccessTokenResponseSchema.parse(await res.json());
+  public static oauthAccess(code: string) {
+    return this.tokenRequest(
+      { grant_type: "authorization_code", code },
+      AccessTokenResponseSchema
+    );
   }
 
   /**
-   * Exchanges a refresh token for a new access token.
+   * Obtains a new access token with a refresh token.
    *
-   * @param refreshToken the refresh token.
-   * @returns the new access token.
+   * @param refreshToken the refresh token issued when the account was linked.
+   * @returns the new access token and its lifetime.
    */
-  public static async refreshToken(refreshToken: string) {
-    const res = await Asana.postOAuth(AsanaUtils.tokenUrl, {
-      grant_type: "refresh_token",
-      refresh_token: refreshToken,
-    });
-    return RefreshTokenResponseSchema.parse(await res.json());
+  public static refreshToken(refreshToken: string) {
+    return this.tokenRequest(
+      { grant_type: "refresh_token", refresh_token: refreshToken },
+      RefreshTokenResponseSchema
+    );
   }
 
   /**
-   * Revokes a refresh token and all access tokens created from it.
+   * Fetches the Asana account an access token belongs to.
    *
-   * @param refreshToken the refresh token, Asana rejects access tokens.
+   * @param accessToken the access token.
+   * @returns the account details.
    */
-  public static async revokeAccess(refreshToken: string) {
-    await Asana.postOAuth(AsanaUtils.revokeUrl, { token: refreshToken });
-  }
-
-  /**
-   * Fetches the workspaces and organizations that the connected user can access.
-   *
-   * @param accessToken the OAuth access token.
-   * @returns the workspaces.
-   */
-  public static async getWorkspaces(accessToken: string) {
-    const workspaces: z.infer<typeof WorkspaceSchema>[] = [];
-    let offset: string | undefined;
-
-    for (let page = 0; page < Asana.maxPages; page++) {
-      const res = await Asana.requestPage(
-        accessToken,
-        `/workspaces?limit=100&opt_fields=name${offset ? `&offset=${encodeURIComponent(offset)}` : ""}`,
-        z.array(WorkspaceSchema)
-      );
-      workspaces.push(...res.data);
-      offset = res.next_page?.offset;
-      if (!offset) {
-        break;
-      }
-    }
-
-    return workspaces;
-  }
-
-  /**
-   * Unfurls an Asana task or project with the connections of the actor's team.
-   *
-   * @param url the Asana resource url.
-   * @param actor the user attempting to unfurl the url.
-   * @returns the resource details.
-   */
-  public static unfurl: UnfurlSignature = async (url: string, actor?: User) => {
-    const resource = URL.canParse(url)
-      ? AsanaUtils.parseUrl(new URL(url))
-      : undefined;
-
-    if (!resource || !actor) {
-      return;
-    }
-
-    const integrations = (await Integration.scope("withAuthentication").findAll(
-      {
-        where: {
-          service: IntegrationService.Asana,
-          teamId: actor.teamId,
-        },
-      }
-    )) as Integration<IntegrationType.Embed>[];
-
-    const { workspaceId } = resource;
-    const candidates = workspaceId
-      ? integrations.filter((integration) =>
-          integration.settings.asana?.workspaces.some(
-            (workspace) => workspace.id === workspaceId
-          )
-        )
-      : integrations;
-
-    if (candidates.length === 0) {
-      return;
-    }
-
-    // Access differs per connected user, so try each until one can read it.
-    let error = "Unknown error";
-    for (const integration of candidates) {
-      try {
-        const accessToken =
-          await integration.authentication.refreshTokenIfNeeded(
-            (refreshToken) => Asana.refreshToken(refreshToken)
-          );
-
-        return resource.type === UnfurlResourceType.Project
-          ? await Asana.unfurlProject(accessToken, resource.id, actor)
-          : await Asana.unfurlTask(accessToken, resource.id, actor);
-      } catch (err) {
-        Logger.warn("Failed to fetch resource from Asana", toError(err));
-        error = toError(err).message;
-      }
-    }
-
-    return { error };
-  };
-
-  private static timeout = 10 * Second.ms;
-
-  private static maxDescriptionLength = 10_000;
-
-  private static maxPages = 10;
-
-  private static async unfurlTask(
-    accessToken: string,
-    id: string,
-    actor: User
-  ) {
-    const fields = [
-      "name",
-      "notes",
-      "permalink_url",
-      "completed",
-      "resource_subtype",
-      "approval_status",
-      "created_at",
-      "created_by.name",
-      "created_by.photo.image_60x60",
-      "custom_fields.representation_type",
-      "custom_fields.display_value",
-      "tags.name",
-      "tags.color",
-    ];
-    const task = await Asana.request(
+  public static getCurrentUser(accessToken: string) {
+    return this.request(
       accessToken,
-      `/tasks/${id}?opt_fields=${fields.join(",")}`,
+      "/users/me",
+      ["name", "email", "photo.image_128x128"],
+      CurrentUserSchema
+    );
+  }
+
+  /**
+   * Fetches a task.
+   *
+   * @param accessToken the access token of the user fetching the task.
+   * @param gid the task gid.
+   * @returns the task details.
+   */
+  public static getTask(accessToken: string, gid: string) {
+    return this.request(
+      accessToken,
+      `/tasks/${gid}`,
+      [
+        "name",
+        "notes",
+        "completed",
+        "due_on",
+        "created_at",
+        "assignee.name",
+        "created_by.name",
+        "memberships.project.gid",
+        "memberships.project.name",
+        "memberships.project.color",
+        "memberships.section.name",
+      ],
       TaskSchema
     );
-
-    return Asana.transformTask(task, actor);
   }
 
-  private static async unfurlProject(
-    accessToken: string,
-    id: string,
+  /**
+   * Fetches a project.
+   *
+   * @param accessToken the access token of the user fetching the project.
+   * @param gid the project gid.
+   * @returns the project details.
+   */
+  public static getProject(accessToken: string, gid: string) {
+    return this.request(
+      accessToken,
+      `/projects/${gid}`,
+      [
+        "gid",
+        "name",
+        "notes",
+        "color",
+        "archived",
+        "created_at",
+        "due_on",
+        "owner.name",
+      ],
+      ProjectSchema
+    );
+  }
+
+  /**
+   * Fetches the number of tasks in a project, and how many are completed.
+   *
+   * @param accessToken the access token of the user fetching the project.
+   * @param gid the project gid.
+   * @returns the task counts.
+   */
+  public static getProjectTaskCounts(accessToken: string, gid: string) {
+    return this.request(
+      accessToken,
+      `/projects/${gid}/task_counts`,
+      ["num_tasks", "num_completed_tasks"],
+      TaskCountsSchema
+    );
+  }
+
+  /**
+   * Whether an Asana account is linked by another user of a team. Only the
+   * existence is checked, so no other user's account or token is loaded.
+   *
+   * @param params.teamId the team to search.
+   * @param params.userId the user whose own linked account is disregarded.
+   * @param params.accountId the gid of the Asana account.
+   * @param options the query options.
+   * @returns true if another user of the team linked the account.
+   */
+  public static async isAccountLinkedByOtherUser(
+    {
+      teamId,
+      userId,
+      accountId,
+    }: { teamId: string; userId: string; accountId: string },
+    options: { transaction?: Transaction } = {}
+  ): Promise<boolean> {
+    const count = await Integration.count({
+      where: {
+        service: IntegrationService.Asana,
+        type: IntegrationType.LinkedAccount,
+        teamId,
+        userId: { [Op.ne]: userId },
+        "settings.asana.account.id": accountId,
+      },
+      transaction: options.transaction,
+    });
+    return count > 0;
+  }
+
+  /**
+   * Finds the Asana account a user linked.
+   *
+   * @param user the user that linked the account.
+   * @param options.transaction the transaction to query within.
+   * @param options.requireAuthentication whether an account whose
+   * authentication is missing is left out, which is the default. Pass false
+   * when linking, so that such an account can be replaced.
+   * @returns the linked account integration with its authentication, or null
+   * when the user has not linked an account.
+   */
+  public static async findLinkedAccount(
+    user: User,
+    {
+      transaction,
+      requireAuthentication = true,
+    }: { transaction?: Transaction; requireAuthentication?: boolean } = {}
+  ) {
+    return Integration.findOne<LinkedAccount>({
+      where: {
+        service: IntegrationService.Asana,
+        type: IntegrationType.LinkedAccount,
+        teamId: user.teamId,
+        userId: user.id,
+      },
+      include: [
+        {
+          model: IntegrationAuthentication,
+          as: "authentication",
+          required: requireAuthentication,
+        },
+      ],
+      transaction,
+    });
+  }
+
+  /**
+   * Unfurls an app.asana.com link with the access of the given user: a task
+   * is shown as an issue with its completion state, and a project as a
+   * project with its progress. Only the user's own linked account is used, so
+   * the result never reveals more than the user can see in Asana themselves.
+   *
+   * @param url the pasted or hovered URL.
+   * @param actor the Outline user requesting the preview.
+   * @returns the resource details, an error when the URL belongs to Asana but
+   * cannot be unfurled for the user, or undefined when it does not belong to
+   * Asana.
+   */
+  public static unfurl: UnfurlSignature = async (url, actor) => {
+    if (!actor || !AsanaUtils.isAsanaUrl(url)) {
+      return undefined;
+    }
+
+    // Other URLs on Asana, such as the inbox or search, are not passed on to
+    // later unfurl providers, which may be external services.
+    const resource = AsanaUtils.parseUrl(url);
+    if (!resource) {
+      return { error: "Unsupported Asana URL" };
+    }
+
+    const linkedAccount = await this.findLinkedAccount(actor);
+    if (!linkedAccount) {
+      Logger.debug(
+        "plugins",
+        `No linked Asana account found for user ${actor.id}`
+      );
+      return { error: "Asana account not linked" };
+    }
+
+    try {
+      const token = await linkedAccount.authentication.refreshTokenIfNeeded(
+        (refreshToken) => this.refreshToken(refreshToken)
+      );
+
+      try {
+        return await this.unfurlResource(url, token, resource, actor);
+      } catch (err) {
+        if (!(err instanceof AsanaApiError) || err.status !== 401) {
+          throw err;
+        }
+
+        // The token was rejected although it should still be valid, which
+        // happens when the user revokes the application in Asana, or when a
+        // refresh above failed and the expired token was kept.
+        const recovered = await this.recoverAccess(linkedAccount, actor);
+        if (!recovered) {
+          return { error: "Asana account not linked" };
+        }
+        return await this.unfurlResource(url, recovered, resource, actor);
+      }
+    } catch (err) {
+      if (
+        err instanceof AsanaApiError &&
+        (err.status === 403 || err.status === 404)
+      ) {
+        if (err.isMissingScope) {
+          // Every preview fails the same way until the application or
+          // ASANA_OAUTH_SCOPES is corrected, so this must not stay hidden
+          // among the resources users simply cannot see.
+          Logger.warn(
+            "Asana refused the request for a missing OAuth scope, check ASANA_OAUTH_SCOPES and the scopes of the OAuth application",
+            toError(err)
+          );
+        } else {
+          // Not visible to the user, or not a task or project after all.
+          Logger.debug(
+            "plugins",
+            `Asana ${resource.type} ${resource.gid} is not visible to user ${actor.id} (${err.status})`
+          );
+        }
+        return { error: "Resource not found" };
+      }
+
+      // Only the token endpoint reports an OAuth error code, so this is a
+      // refresh that Asana refused for a reason other than a revoked token,
+      // which is a problem of the installation rather than of the resource.
+      if (err instanceof AsanaApiError && err.code) {
+        Logger.error(
+          "Asana refused to refresh an access token, check ASANA_CLIENT_ID and ASANA_CLIENT_SECRET",
+          err
+        );
+        return { error: errToString(err) };
+      }
+
+      Logger.warn("Failed to fetch resource from Asana", toError(err));
+      return { error: errToString(err) || "Unknown error" };
+    }
+  };
+
+  /**
+   * Refreshes the access token of a linked account after Asana rejected it.
+   * When Asana also rejects the refresh token itself the user has revoked the
+   * application, so the linked account is removed and the user is asked to
+   * connect again in their settings. A refresh that Asana refuses for any
+   * other reason, such as wrong application credentials, is a problem of the
+   * installation and leaves the account in place.
+   *
+   * @param linkedAccount the linked account whose token was rejected.
+   * @param actor the user the account belongs to.
+   * @returns the new access token, or undefined when the account was removed.
+   * @throws {Error} when the refresh fails for another reason, such as a
+   * network error or a misconfigured OAuth application.
+   */
+  private static async recoverAccess(
+    linkedAccount: LinkedAccount,
+    actor: User
+  ): Promise<string | undefined> {
+    const { authentication } = linkedAccount;
+
+    // A refresh token is always issued when linking, without one the access
+    // cannot be restored and the user has to connect again.
+    if (!authentication.refreshToken) {
+      return this.removeRevokedAccount(linkedAccount, actor);
+    }
+
+    try {
+      const refreshed = await this.refreshToken(authentication.refreshToken);
+      await authentication.update({
+        token: refreshed.access_token,
+        refreshToken: refreshed.refresh_token || authentication.refreshToken,
+        expiresAt: addSeconds(Date.now(), refreshed.expires_in),
+      });
+      return refreshed.access_token;
+    } catch (err) {
+      if (!(err instanceof AsanaApiError)) {
+        throw err;
+      }
+
+      // Only "invalid_grant" means the refresh token is no longer valid. A
+      // wrong client id or secret is refused with the same status but as
+      // "invalid_client" or "invalid_request", which must not remove the
+      // accounts of every user in the installation. Such a refusal is
+      // reported by unfurl, which logs every failure once.
+      if (err.code === "invalid_grant") {
+        return this.removeRevokedAccount(linkedAccount, actor);
+      }
+      throw err;
+    }
+  }
+
+  /**
+   * Removes a linked account whose access was revoked in Asana, the same way
+   * as when the user disconnects it in their settings: the integration is
+   * deleted with an event, and the processor of that event clears the
+   * previews fetched with the account and removes its stored tokens.
+   *
+   * @param linkedAccount the linked account to remove.
+   * @param actor the user the account belongs to.
+   * @returns undefined, as there is no access token to continue with.
+   */
+  private static async removeRevokedAccount(
+    linkedAccount: LinkedAccount,
+    actor: User
+  ): Promise<undefined> {
+    Logger.info(
+      "plugins",
+      `Asana access of user ${actor.id} was revoked, removing the linked account`
+    );
+    await linkedAccount.destroyWithCtx(createContext({ user: actor }));
+    return undefined;
+  }
+
+  private static unfurlResource(
+    url: string,
+    token: string,
+    resource: AsanaResource,
     actor: User
   ) {
-    const fields = [
-      "name",
-      "notes",
-      "permalink_url",
-      "color",
-      "completed",
-      "archived",
-      "created_at",
-      "due_on",
-      "owner.name",
-      "owner.photo.image_60x60",
-    ];
-    const [project, counts] = await Promise.all([
-      Asana.request(
-        accessToken,
-        `/projects/${id}?opt_fields=${fields.join(",")}`,
-        ProjectSchema
-      ),
-      Asana.request(
-        accessToken,
-        `/projects/${id}/task_counts?opt_fields=num_tasks,num_completed_tasks`,
-        TaskCountsSchema
-      ),
-    ]);
-
-    return Asana.transformProject(project, counts, actor);
+    return resource.type === "task"
+      ? this.unfurlTask(url, token, resource, actor)
+      : this.unfurlProject(url, token, resource, actor);
   }
 
-  private static transformTask(task: Task, actor: User) {
-    const isApproval = task.resource_subtype === "approval";
-    const status =
-      (isApproval && task.approval_status) ||
-      (task.completed ? "completed" : "incomplete");
-    const customId = task.custom_fields?.find(
-      (field) => field.representation_type === "custom_id"
-    )?.display_value;
+  private static async unfurlTask(
+    url: string,
+    token: string,
+    resource: AsanaTask,
+    actor: User
+  ): Promise<UnfurlIssueOrPR> {
+    const task = await this.getTask(token, resource.gid);
+    const lng = opts(actor);
+
+    // Prefer the project the link was copied from; a task can live in several.
+    const memberships = task.memberships.filter(
+      (membership): membership is ProjectMembership => !!membership.project
+    );
+    const membership =
+      memberships.find((m) => m.project.gid === resource.projectGid) ??
+      memberships.find((m) => m.section) ??
+      memberships[0];
+    const section = membership?.section?.name ?? "";
+
+    // The line is rendered as Markdown together with the notes, so it is
+    // escaped as a whole: the translation and the date are not trusted to be
+    // free of punctuation any more than the name is.
+    const details = this.escapeMarkdown(
+      [
+        task.assignee
+          ? t("Assigned to {{ name }}", { name: task.assignee.name, ...lng })
+          : null,
+        task.due_on
+          ? t("Due {{ date }}", {
+              date: dateToReadable(task.due_on, actor.language),
+              ...lng,
+            })
+          : null,
+      ]
+        .filter(Boolean)
+        .join(" · ")
+    );
 
     return {
       type: UnfurlResourceType.Issue,
-      url: task.permalink_url,
-      // The gid is never shown in Asana, only the optional custom ID is.
-      id: customId ?? "",
+      url,
+      // Tasks have no short identifier, the section takes its place next to
+      // the name, e.g. "Task name  In progress".
+      id: env.ASANA_SHOW_SECTION ? section : "",
       title: task.name,
-      description: task.notes?.slice(0, Asana.maxDescriptionLength) || null,
+      description:
+        [details, this.formatNotes(task.notes)].filter(Boolean).join("\n\n") ||
+        null,
       author: {
-        name: task.created_by?.name ?? t("Unknown", opts(actor)),
-        avatarUrl: task.created_by?.photo?.image_60x60 ?? "",
+        name: task.created_by?.name ?? "",
+        avatarUrl: "",
       },
-      labels: task.tags.map((tag) => ({
-        name: tag.name,
-        color: AsanaUtils.getColor(tag.color),
+      labels: memberships.map((m) => ({
+        name: m.section
+          ? `${m.project.name} / ${m.section.name}`
+          : m.project.name,
+        color: AsanaUtils.getColorForProject(m.project.color),
       })),
-      state: {
-        type: task.resource_subtype === "milestone" ? "milestone" : "task",
-        name: status,
-        color: AsanaUtils.getStatusColor(status),
-      },
+      state: task.completed
+        ? {
+            type: "completed",
+            name: t("Completed", lng),
+            color: AsanaUtils.completedColor,
+          }
+        : {
+            type: "incomplete",
+            name: t("Incomplete", lng),
+            color: AsanaUtils.incompleteColor,
+          },
       createdAt: task.created_at,
     } satisfies UnfurlIssueOrPR;
   }
 
-  private static transformProject(
-    project: Project,
-    counts: TaskCounts,
+  private static async unfurlProject(
+    url: string,
+    token: string,
+    resource: AsanaProject,
     actor: User
-  ) {
-    const status = project.completed
-      ? "complete"
-      : project.archived
-        ? "archived"
-        : "active";
+  ): Promise<UnfurlProject> {
+    const lng = opts(actor);
+    const project = await this.getProject(token, resource.gid);
+
+    // The task counts have a stricter rate limit than other requests, so they
+    // are only asked for once the project itself could be fetched, which also
+    // keeps a retry with a refreshed token from asking twice. The progress is
+    // only an extra, so the project is shown without it when they cannot be
+    // fetched.
+    const counts = await this.getProjectTaskCounts(token, resource.gid).catch(
+      (err) => {
+        Logger.debug(
+          "plugins",
+          `Task counts of Asana project ${resource.gid} are unavailable: ${errToString(err)}`
+        );
+        return undefined;
+      }
+    );
 
     return {
       type: UnfurlResourceType.Project,
-      url: project.permalink_url,
-      id: project.gid,
+      url,
+      // Projects have no short identifier that is meaningful to users, and
+      // the gid would be shown in place of the progress when that is missing.
+      id: "",
       name: project.name,
-      color: AsanaUtils.getColor(project.color),
-      description: project.notes?.slice(0, Asana.maxDescriptionLength) || null,
-      lead: project.owner
+      color: AsanaUtils.getColorForProject(project.color),
+      description: this.formatNotes(project.notes) || null,
+      lead: project.owner ? { name: project.owner.name, avatarUrl: "" } : null,
+      state: project.archived
         ? {
-            name: project.owner.name ?? t("Unknown", opts(actor)),
-            avatarUrl: project.owner.photo?.image_60x60 ?? "",
+            type: "archived",
+            name: t("Archived", lng),
+            color: AsanaUtils.incompleteColor,
           }
-        : null,
-      state: {
-        type: status,
-        name: Asana.getStatusName(status, actor),
-        color: AsanaUtils.getStatusColor(status),
-      },
+        : {
+            type: "active",
+            name: t("Active", lng),
+            color: AsanaUtils.completedColor,
+          },
       labels: [],
-      progress: counts.num_tasks
-        ? counts.num_completed_tasks / counts.num_tasks
-        : 0,
+      progress: counts
+        ? counts.num_tasks > 0
+          ? counts.num_completed_tasks / counts.num_tasks
+          : 0
+        : undefined,
       createdAt: project.created_at,
-      targetDate: project.due_on ?? null,
+      targetDate: project.due_on,
     } satisfies UnfurlProject;
   }
 
-  private static getStatusName(status: string, actor: User) {
-    switch (status) {
-      case "complete":
-        return t("Complete", opts(actor));
-      case "archived":
-        return t("Archived", opts(actor));
-      default:
-        return "";
-    }
+  /**
+   * Prepares the notes of a task or project for display in a preview, which
+   * renders descriptions as Markdown. Asana's notes are plain text, so they
+   * are cut off when too long and then escaped so that they are shown as
+   * written, with their line breaks.
+   *
+   * @param notes the notes, if any.
+   * @returns the notes as Markdown, empty when there are none.
+   */
+  private static formatNotes(notes: string | null | undefined): string {
+    const truncated = truncate((notes ?? "").trim(), {
+      length: maxDescriptionLength,
+      omission: "…",
+    });
+    return this.escapeMarkdown(truncated);
   }
 
-  private static async postOAuth(url: string, params: Record<string, string>) {
-    const res = await fetch(url, {
+  /**
+   * Escapes plain text so that Markdown renders it as written. Blank lines
+   * separate paragraphs, any other line break becomes a hard break, and lines
+   * are not indented as that would start a code block.
+   *
+   * @param text the plain text.
+   * @returns the text as Markdown.
+   */
+  private static escapeMarkdown(text: string): string {
+    return text
+      .replace(/\r\n?/g, "\n")
+      .split(/\n{2,}/)
+      .map((paragraph) =>
+        paragraph
+          .split("\n")
+          .map((line) =>
+            line
+              .trim()
+              .replace(markdownPunctuation, "\\$&")
+              .replace(markdownListMarker, "$1\\$2")
+          )
+          .join("  \n")
+      )
+      .join("\n\n");
+  }
+
+  /**
+   * Requests a token from Asana's OAuth endpoint on behalf of the application.
+   *
+   * @param params the grant parameters, such as the code or refresh token.
+   * @param schema the schema of the expected response.
+   * @returns the parsed response.
+   * @throws {AsanaApiError} when Asana does not issue a token, with status 400
+   * or 401 when the code or refresh token is no longer valid.
+   */
+  private static async tokenRequest<T>(
+    params: Record<string, string>,
+    schema: z.ZodType<T>
+  ): Promise<T> {
+    const res = await fetch(AsanaUtils.tokenUrl, {
       method: "POST",
-      timeout: Asana.timeout,
-      headers: { Accept: "application/json" },
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded",
+        Accept: "application/json",
+      },
       body: new URLSearchParams({
-        client_id: env.ASANA_CLIENT_ID!,
-        client_secret: env.ASANA_CLIENT_SECRET!,
+        client_id: env.ASANA_CLIENT_ID ?? "",
+        client_secret: env.ASANA_CLIENT_SECRET ?? "",
+        redirect_uri: AsanaUtils.callbackUrl(),
         ...params,
       }),
+      timeout: requestTimeout,
     });
 
-    if (!res.ok) {
-      throw new Error(`Error in Asana OAuth request; status: ${res.status}`);
+    if (res.status !== 200) {
+      const body = await res.text();
+      throw new AsanaApiError(
+        res.status,
+        `error requesting ${params.grant_type} token, ${body}`,
+        this.parseJson(body, TokenErrorSchema)?.error
+      );
     }
 
-    return res;
+    return schema.parse(await res.json());
   }
 
+  /**
+   * Parses a response body against a schema without throwing, for error
+   * bodies that may not be JSON at all.
+   *
+   * @param body the response body.
+   * @param schema the schema of the expected body.
+   * @returns the parsed body, or undefined when it does not match.
+   */
+  private static parseJson<T>(body: string, schema: z.ZodType<T>) {
+    try {
+      const result = schema.safeParse(JSON.parse(body));
+      return result.success ? result.data : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * Performs a request against the Asana API, asking for the given fields
+   * only.
+   *
+   * @param accessToken the access token to authenticate with.
+   * @param path the API path, e.g. "/tasks/123".
+   * @param fields the fields to include in the response.
+   * @param schema the schema of the data in the response.
+   * @returns the data of the response.
+   * @throws {AsanaApiError} when Asana responds with an error status.
+   */
   private static async request<T>(
     accessToken: string,
     path: string,
+    fields: string[],
     schema: z.ZodType<T>
   ): Promise<T> {
-    return (await Asana.requestPage(accessToken, path, schema)).data;
-  }
-
-  private static async requestPage<T>(
-    accessToken: string,
-    path: string,
-    schema: z.ZodType<T>
-  ) {
-    const res = await fetch(`${AsanaUtils.apiUrl}${path}`, {
-      timeout: Asana.timeout,
-      headers: {
-        Accept: "application/json",
-        Authorization: `Bearer ${accessToken}`,
-      },
-    });
+    const res = await fetch(
+      `${AsanaUtils.apiUrl}${path}?opt_fields=${encodeURIComponent(fields.join(","))}`,
+      {
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          Accept: "application/json",
+        },
+        timeout: requestTimeout,
+      }
+    );
 
     if (!res.ok) {
-      throw new Error(`Error in Asana API request; status: ${res.status}`);
+      // The message tells a missing scope apart from a hidden resource.
+      const body = await res.text();
+      throw new AsanaApiError(
+        res.status,
+        this.parseJson(body, ApiErrorSchema)?.errors[0]?.message
+      );
     }
 
-    return z
-      .object({
-        data: schema,
-        next_page: z.object({ offset: z.string() }).nullish(),
-      })
-      .parse(await res.json());
+    return z.object({ data: schema }).parse(await res.json()).data;
   }
 }

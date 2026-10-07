@@ -1,10 +1,9 @@
-import type { IntegrationSettings, IntegrationType } from "@shared/types";
-import { IntegrationService } from "@shared/types";
 import { createLazyComponent } from "~/components/LazyLoad";
+import env from "~/env";
 import { Hook, PluginManager } from "~/utils/PluginManager";
 import config from "../plugin.json";
 import { AsanaUtils } from "../shared/AsanaUtils";
-import Icon from "./Icon";
+import { AsanaIcon } from "./Icon";
 
 PluginManager.add([
   {
@@ -12,34 +11,24 @@ PluginManager.add([
     type: Hook.Settings,
     value: {
       group: "Integrations",
-      icon: Icon,
+      icon: AsanaIcon,
       description:
-        "Connect your Asana account to Outline to enable rich, real-time task and project previews inside documents.",
+        "Connect your Asana account to Outline to enable rich task and project previews inside documents.",
+      // Every member links their own account, previews use their own access.
+      // Until the integration is configured only admins see it.
+      enabled: (_team, user) => !!env.ASANA_CLIENT_ID || user.isAdmin,
       component: createLazyComponent(() => import("./Settings")),
     },
   },
-  {
-    ...config,
-    type: Hook.MentionProvider,
-    value: {
-      service: IntegrationService.Asana,
-      isMentionable: (url, integration) => {
-        const settings =
-          integration.settings as IntegrationSettings<IntegrationType.Embed>;
-        const resource = AsanaUtils.parseUrl(url);
-        if (!resource) {
-          return false;
-        }
-
-        // Older URLs do not include the workspace, so any connection may match.
-        return (
-          !resource.workspaceId ||
-          !!settings.asana?.workspaces.some(
-            (workspace) => workspace.id === resource.workspaceId
-          )
-        );
-      },
-      mentionType: (url) => AsanaUtils.mentionType(url),
-    },
-  },
 ]);
+
+// Links to tasks and projects become issue and project mentions whether or
+// not the viewer has linked an account yet, as the type is decided when the
+// mention is created.
+if (env.ASANA_CLIENT_ID) {
+  PluginManager.add({
+    ...config,
+    type: Hook.UrlMentionProvider,
+    value: (url: URL) => AsanaUtils.mentionType(url),
+  });
+}
