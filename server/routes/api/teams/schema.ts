@@ -1,6 +1,7 @@
 import { z } from "zod";
 import {
   CommentingAccess,
+  CommentMarkStyle,
   EmailDisplay,
   TeamPreference,
   TOCPosition,
@@ -95,6 +96,8 @@ export const TeamsUpdateSchema = BaseSchema.extend({
           .refine((val) => TeamValidation.sessionLengthDays.includes(val), {
             error: "must be one of the available session lengths",
           }),
+        /** How text with inline comments is highlighted in documents by default. */
+        [TeamPreference.CommentMarkStyle]: z.enum(CommentMarkStyle),
       })
       .partial()
       .optional(),

@@ -11,6 +11,7 @@ import {
   UserPreference,
   EmailDisplay,
   CommentingAccess,
+  CommentMarkStyle,
   NotificationBadgeType,
 } from "./types";
 
@@ -109,6 +110,7 @@ export const TeamPreferenceDefaults: TeamPreferences = {
   [TeamPreference.PersonalDocs]: true,
   [TeamPreference.DefaultShareExpiryDays]: 0,
   [TeamPreference.SessionLengthDays]: 90,
+  [TeamPreference.CommentMarkStyle]: CommentMarkStyle.Underline,
 };
 
 export const DocumentPreferenceDefaults: DocumentPreferences = {

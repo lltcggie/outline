@@ -35,6 +35,14 @@ export enum CommentingAccess {
   Everyone = "everyone",
 }
 
+/** How text with inline comments is highlighted in documents. */
+export enum CommentMarkStyle {
+  /** A thin underline below the text, filled in on hover. */
+  Underline = "underline",
+  /** A filled background behind the text with a bottom border. */
+  Highlight = "highlight",
+}
+
 /** Workspace-level preferences. */
 export enum TeamPreference {
   /** Whether documents have a separate edit mode instead of always editing. */
@@ -71,6 +79,8 @@ export enum TeamPreference {
   DefaultShareExpiryDays = "defaultShareExpiryDays",
   /** The number of days until users must sign in again. */
   SessionLengthDays = "sessionLengthDays",
+  /** How text with inline comments is highlighted in documents by default. */
+  CommentMarkStyle = "commentMarkStyle",
 }
 
 /** Workspace preference values, keyed by preference. */
@@ -92,4 +102,5 @@ export type TeamPreferences = {
   [TeamPreference.PersonalDocs]?: boolean;
   [TeamPreference.DefaultShareExpiryDays]?: number;
   [TeamPreference.SessionLengthDays]?: number;
+  [TeamPreference.CommentMarkStyle]?: CommentMarkStyle;
 };
