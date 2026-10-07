@@ -34,7 +34,7 @@ function Editor({ ref, ...props }: Props & { ref?: React.Ref<SharedEditor> }) {
   const { shareId } = useShare();
   const embeds = useEmbeds(!shareId);
   const localRef = React.useRef<SharedEditor | null>(null);
-  const preferences = useCurrentUser({ rejectOnEmpty: false })?.preferences;
+  const user = useCurrentUser({ rejectOnEmpty: false });
   const previousCommentIds = React.useRef<string[] | undefined>(undefined);
 
   const handleUploadFile = React.useCallback(
@@ -194,7 +194,8 @@ function Editor({ ref, ...props }: Props & { ref?: React.Ref<SharedEditor> }) {
               ref={mergedRef}
               uploadFile={handleUploadFile}
               embeds={embeds}
-              userPreferences={preferences}
+              userPreferences={user?.preferences}
+              dateTimeFormatter={user?.dateTimeFormatter}
               {...props}
               onClickLink={handleClickLink}
               onChange={handleChange}
