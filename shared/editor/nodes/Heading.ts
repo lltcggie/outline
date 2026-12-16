@@ -146,7 +146,9 @@ export default class Heading extends Node<HeadingOptions> {
       return;
     }
 
-    const hash = `#${anchor.id}`;
+    // Headings in languages such as Japanese produce a non-ASCII id. Encode it
+    // so that the url is not cut short where it is pasted and auto-linked.
+    const hash = `#${encodeURIComponent(anchor.id)}`;
 
     // the existing url might contain a hash already, lets make sure to remove
     // that rather than appending another one, along with any /edit suffix.
