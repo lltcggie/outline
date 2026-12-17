@@ -379,6 +379,24 @@ outline-search-pgroonga のコンパイル済みプラグインをマウント�
 - 上流が `slug` パッケージの base64 への代用の仕方を変えても、`20261120120000` はその時点までに保存されたURLを対象にした固定の計算なので直さない。
 - マイグレーションのテストは `server/test/migrations/` に置いてある。`yarn db:migrate`（sequelize-cli）は `server/migrations` に置いた `.test.ts` もマイグレーションとして実行しようとして失敗する（起動時の実行は `*.js` だけを読むので気づきにくい）。どちらのマイグレーションも全コレクションを書き換えるので、テストは `server/test/support.ts` の `getIsolatedCollectionsTable` が作る接続で実行する。その接続では `collections` が一時テーブルになり、同時に走る他のテストの行を読み書きしない。
 
+## 共同編集のカーソル情報の本人確認が、複数人での閲覧時に接続を切らないようにする
+
+### 変更の概要
+
+上流の `server/collaboration/AwarenessIdentityExtension.ts` は、クライアントが送るカーソル情報（awareness）に他人のユーザーIDが入っていると、接続を 4403（Authorization Failed）で切る。このチェックは上流の #15046（2026-12-15）でメッセージの読み取りが直るまで、接続確立後に届くメッセージに対しては実行されていなかった（接続確立中にキューされた最初のメッセージだけは `Buffer` で渡るので検査されていた）。すべてのメッセージに対して実行されるようになった結果、同じドキュメントを2人以上で開くと全員が数秒おきに切断と再接続を繰り返し、画面右下に「認証に失敗しました」が出るようになった。
+
+原因は、クライアントのライブラリ（`@hocuspocus/provider` 1.1.3）が、サーバーから受け取った他人のカーソル情報をそのままサーバーに送り返すこと。サーバーはこの送り返しをなりすましと判定していた。サーバーのログには `Awareness identity mismatch, closing connection` が出る。
+
+フォークでは次の2点を変えてある。
+
+- サーバー: 送られてきた情報が、サーバーが持っているそのクライアントの情報より新しくないときは、検査の対象にしない（`isDiscarded`）。そのような情報は y-protocols の `applyAwarenessUpdate` が適用時に捨てるので、なりすましには使えない。判定の条件は `applyAwarenessUpdate` と同じにしてある。新しい情報に対する本人確認は上流のまま。
+- クライアント: `app/utils/multiplayer/CollaborationProvider.ts` の `awarenessUpdateHandler` で、自分のカーソル情報の変更だけを送る。更新前から開いたままのタブは送り返しを続けるので、サーバー側の変更も必要。
+
+### 注意事項
+
+- 上流をマージするとき、上流が同じ問題を直していたら上流の修正を採り、こちらの変更（`isDiscarded` と `awarenessUpdateHandler`）は外す。上流が `@hocuspocus/provider` を更新して送り返しが無くなった場合も、`awarenessUpdateHandler` は外してよい。
+- `server/collaboration/AwarenessIdentityExtension.test.ts` の「with connected clients」は、実際のサーバーとクライアントをつないで切断が起きないことを確かめる。上流のマージ後にこのテストが切断（4403）で落ちたら、同じ問題が再発している。このテストは `@hocuspocus/provider` 1.1.3 が他人の情報を送り返すことを前提にしているので、上流がライブラリを更新して送り返さなくなると、切断ではなく「送り返しが届かない」待ち時間切れで落ちる。その場合は `awarenessUpdateHandler` の上書きと一緒にテストを見直す。
+
 ## バージョンタグでDockerイメージをDocker Hubに公開する
 
 ### 仕組み

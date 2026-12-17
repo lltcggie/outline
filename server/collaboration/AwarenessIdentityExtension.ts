@@ -6,6 +6,7 @@ import {
   readVarUint,
   readVarUint8Array,
 } from "lib0/decoding";
+import type { Awareness } from "y-protocols/awareness";
 import { AuthorizationFailed } from "@shared/collaboration/CloseEvents";
 import Logger from "@server/logging/Logger";
 import type { withContext } from "./types";
@@ -24,6 +25,10 @@ interface AwarenessState {
  * Clients control their own awareness - the raw message is inspected before it
  * is applied so a forged state is never broadcast. When a violation is detected
  * the sending connection is closed.
+ *
+ * Clients also send back the states of others that they received from the
+ * server. These are not newer than the states held here, so they are discarded
+ * when the message is applied and are not validated.
  */
 export default class AwarenessIdentityExtension implements Extension {
   async beforeHandleMessage({
@@ -50,8 +55,12 @@ export default class AwarenessIdentityExtension implements Extension {
 
     for (let i = 0; i < count; i++) {
       const clientId = readVarUint(payload);
-      readVarUint(payload);
+      const clock = readVarUint(payload);
       const encoded = readVarString(payload);
+
+      if (this.isDiscarded(document.awareness, clientId, clock, encoded)) {
+        continue;
+      }
 
       const owner = this.findClientOwner(document, clientId);
       if (owner !== undefined && owner !== socketId) {
@@ -83,6 +92,36 @@ export default class AwarenessIdentityExtension implements Extension {
       });
       throw AuthorizationFailed;
     }
+  }
+
+  /**
+   * Whether an entry of an awareness update is discarded when it is applied,
+   * because the state held for the client is at least as recent. Mirrors the
+   * condition in `applyAwarenessUpdate` of y-protocols.
+   *
+   * @param awareness the awareness of the document on the server.
+   * @param clientId the client the entry is for.
+   * @param clock the clock of the entry.
+   * @param encoded the JSON encoded state of the entry.
+   * @returns true if applying the entry changes nothing.
+   */
+  private isDiscarded(
+    awareness: Awareness,
+    clientId: number,
+    clock: number,
+    encoded: string
+  ): boolean {
+    const currentClock = awareness.meta.get(clientId)?.clock ?? 0;
+    if (currentClock < clock) {
+      return false;
+    }
+
+    // A removal with the current clock still removes a state that is held.
+    return !(
+      currentClock === clock &&
+      awareness.states.has(clientId) &&
+      JSON.parse(encoded) === null
+    );
   }
 
   private findClientOwner(

@@ -38,6 +38,13 @@ export interface ConnectionMessageEvent {
   };
 }
 
+/** The clients whose awareness state changed in an update. */
+interface AwarenessChanges {
+  added: number[];
+  updated: number[];
+  removed: number[];
+}
+
 export interface SyncStateEvent {
   /** Whether there are local edits the server has not confirmed. */
   hasUnsyncedChanges: boolean;
@@ -77,6 +84,30 @@ export class CollaborationProvider extends HocuspocusProvider {
   onMessage(event: Parameters<HocuspocusProvider["onMessage"]>[0]) {
     super.onMessage(event);
     this.updateSyncState();
+  }
+
+  /**
+   * Sends changes to the local awareness state only. The inherited handler
+   * also sends back the state of every other client as it arrives, which the
+   * server already holds.
+   *
+   * @param changes the clients whose state changed.
+   * @param origin what caused the change.
+   */
+  awarenessUpdateHandler(changes: AwarenessChanges, origin: unknown) {
+    // The document's client id can change, awareness keeps its own.
+    const isLocal = (clientId: number) => clientId === this.awareness.clientID;
+    const local = {
+      added: changes.added.filter(isLocal),
+      updated: changes.updated.filter(isLocal),
+      removed: changes.removed.filter(isLocal),
+    };
+
+    if (!local.added.length && !local.updated.length && !local.removed.length) {
+      return;
+    }
+
+    super.awarenessUpdateHandler(local, origin);
   }
 
   /**

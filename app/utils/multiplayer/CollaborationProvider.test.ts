@@ -1,6 +1,11 @@
 import { MessageType } from "@hocuspocus/provider";
 import * as encoding from "lib0/encoding";
 import WebSocket from "ws";
+import {
+  Awareness,
+  applyAwarenessUpdate,
+  encodeAwarenessUpdate,
+} from "y-protocols/awareness";
 import { writeUpdate } from "y-protocols/sync";
 import * as Y from "yjs";
 import {
@@ -156,6 +161,77 @@ describe("CollaborationProvider", () => {
 
     expect(provider.hasPendingChanges).toBe(true);
     expect(events).toHaveLength(1);
+  });
+
+  describe("awareness", () => {
+    let remote: Awareness;
+
+    const sentClients = (send: { mock: { calls: unknown[][] } }) =>
+      send.mock.calls.flatMap(([, args]) =>
+        args && typeof args === "object" && "clients" in args
+          ? [args.clients]
+          : []
+      );
+
+    const receiveRemoteState = () => {
+      remote.setLocalState({ user: { id: "user-2" } });
+      applyAwarenessUpdate(
+        provider.awareness,
+        encodeAwarenessUpdate(remote, [remote.clientID]),
+        provider
+      );
+    };
+
+    beforeEach(() => {
+      remote = new Awareness(new Y.Doc());
+    });
+
+    afterEach(() => {
+      remote.destroy();
+    });
+
+    it("sends changes to the local state", () => {
+      const send = vi.spyOn(provider, "send");
+
+      provider.setAwarenessField("user", { id: "user-1" });
+
+      expect(sentClients(send)).toEqual([[doc.clientID]]);
+    });
+
+    it("sends changes to the local state after the document client id changes", () => {
+      // Yjs replaces the client id of a document when it detects a conflict,
+      // while awareness keeps the one it was created with.
+      doc.clientID += 1;
+      const send = vi.spyOn(provider, "send");
+
+      provider.setAwarenessField("user", { id: "user-1" });
+
+      expect(sentClients(send)).toEqual([[provider.awareness.clientID]]);
+    });
+
+    it("does not send back a state received from another client", () => {
+      const send = vi.spyOn(provider, "send");
+
+      receiveRemoteState();
+
+      expect(provider.awareness.getStates().has(remote.clientID)).toBe(true);
+      expect(sentClients(send)).toEqual([]);
+    });
+
+    it("does not send back the removal of another client", () => {
+      receiveRemoteState();
+      const send = vi.spyOn(provider, "send");
+
+      remote.setLocalState(null);
+      applyAwarenessUpdate(
+        provider.awareness,
+        encodeAwarenessUpdate(remote, [remote.clientID]),
+        provider
+      );
+
+      expect(provider.awareness.getStates().has(remote.clientID)).toBe(false);
+      expect(sentClients(send)).toEqual([]);
+    });
   });
 
   describe("with local persistence", () => {
